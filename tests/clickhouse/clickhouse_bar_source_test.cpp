@@ -80,11 +80,11 @@ struct Fixture {
                 return ReadySnapshots;
               if (Sql.find("FROM securities") != std::string::npos)
                 return SecuritiesRows;
-              if (Sql.find(
-                      "SELECT DISTINCT secid, interval_sec FROM candle_day_stats") !=
-                  std::string::npos) {
+              if (Sql.find("SELECT DISTINCT secid, interval_sec FROM "
+                           "candle_day_stats") != std::string::npos) {
                 if (FailCandleDayStats)
-                  throw worker::ClickHouseError("UNKNOWN_TABLE: candle_day_stats");
+                  throw worker::ClickHouseError(
+                      "UNKNOWN_TABLE: candle_day_stats");
                 return StoredIntervalsRows;
               }
               if (Sql.find(

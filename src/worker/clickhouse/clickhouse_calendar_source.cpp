@@ -119,11 +119,11 @@ ClickHouseCalendarSource::loadSnapshotCalendar(const std::string &SnapshotId) {
     if (It != CalendarBySnapshot.end())
       return It->second;
   }
-  const auto Rows = parseTabSeparated(Client->query(
-      "SELECT toString(date), is_trading FROM trading_calendar "
-      "WHERE snapshot_id = {sid:UUID} "
-      "ORDER BY date ASC FORMAT TabSeparated",
-      {{"sid", SnapshotId}}));
+  const auto Rows = parseTabSeparated(
+      Client->query("SELECT toString(date), is_trading FROM trading_calendar "
+                    "WHERE snapshot_id = {sid:UUID} "
+                    "ORDER BY date ASC FORMAT TabSeparated",
+                    {{"sid", SnapshotId}}));
 
   auto Days = std::make_shared<std::vector<core::TradingDay>>();
   Days->reserve(Rows.size());
@@ -160,16 +160,16 @@ std::vector<core::TradingDay> ClickHouseCalendarSource::tradingDays(
     return {};
 
   const auto AllDays = loadSnapshotCalendar(SnapshotId);
-  const auto Begin = std::lower_bound(
-      AllDays->begin(), AllDays->end(), FromYmd,
-      [](const core::TradingDay &Day, std::int32_t Ymd) {
-        return Day.Yyyymmdd < Ymd;
-      });
-  const auto End = std::upper_bound(
-      Begin, AllDays->end(), ToYmd,
-      [](std::int32_t Ymd, const core::TradingDay &Day) {
-        return Ymd < Day.Yyyymmdd;
-      });
+  const auto Begin =
+      std::lower_bound(AllDays->begin(), AllDays->end(), FromYmd,
+                       [](const core::TradingDay &Day, std::int32_t Ymd) {
+                         return Day.Yyyymmdd < Ymd;
+                       });
+  const auto End =
+      std::upper_bound(Begin, AllDays->end(), ToYmd,
+                       [](std::int32_t Ymd, const core::TradingDay &Day) {
+                         return Ymd < Day.Yyyymmdd;
+                       });
   return std::vector<core::TradingDay>(Begin, End);
 }
 

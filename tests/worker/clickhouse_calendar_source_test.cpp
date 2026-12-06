@@ -114,8 +114,8 @@ TEST(ClickHouseCalendarSource, SnapshotGoesAsParameterAndOrdersByDate) {
 
 TEST(ClickHouseCalendarSource, CachesReadyAndCalendarPerSnapshotInMemory) {
   Fixture F;
-  F.CalendarRows =
-      "2026-09-30\t1\n2026-10-19\t1\n2026-10-24\t0\n2026-10-26\t1\n2026-11-02\t1\n";
+  F.CalendarRows = "2026-09-30\t1\n2026-10-19\t1\n2026-10-24\t0\n2026-10-"
+                   "26\t1\n2026-11-02\t1\n";
   auto Source = F.calendar();
 
   const auto Oct = Source.tradingDays(kSnap, 20261001, 20261031);

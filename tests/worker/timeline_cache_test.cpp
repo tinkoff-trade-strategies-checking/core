@@ -664,14 +664,15 @@ TEST(TimelineCache, GetOrLoadPropagatesExceptionAndClearsInFlight) {
   for (int I = 0; I < kThreads; ++I) {
     Threads.emplace_back([&]() {
       try {
-        (void)Cache.getOrLoad(Key, [&]() -> std::shared_ptr<const core::Timeline> {
-          const int CallNum = ++LoaderCalls;
-          if (CallNum == 1) {
-            LoaderEntered.set_value();
-          }
-          ReleaseFuture.wait();
-          throw std::runtime_error("boom");
-        });
+        (void)Cache.getOrLoad(Key,
+                              [&]() -> std::shared_ptr<const core::Timeline> {
+                                const int CallNum = ++LoaderCalls;
+                                if (CallNum == 1) {
+                                  LoaderEntered.set_value();
+                                }
+                                ReleaseFuture.wait();
+                                throw std::runtime_error("boom");
+                              });
       } catch (const std::runtime_error &Ex) {
         if (std::string(Ex.what()) == "boom") {
           ++CaughtErrors;

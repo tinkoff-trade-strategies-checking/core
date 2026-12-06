@@ -335,11 +335,11 @@ ClickHouseBarSource::loadSnapshotSecurities(const std::string &SnapshotId) {
     if (It != SecuritiesBySnapshot.end())
       return It->second;
   }
-  const std::string Body = Client->query(
-      "SELECT secid, sector, lot_size, price_step FROM "
-      "securities WHERE snapshot_id = {snapshot_id:UUID} "
-      "FORMAT TabSeparated",
-      {{"snapshot_id", SnapshotId}});
+  const std::string Body =
+      Client->query("SELECT secid, sector, lot_size, price_step FROM "
+                    "securities WHERE snapshot_id = {snapshot_id:UUID} "
+                    "FORMAT TabSeparated",
+                    {{"snapshot_id", SnapshotId}});
   auto Loaded = std::make_shared<SnapshotSecurities>();
   forEachTabSeparatedRow(Body, [&](std::span<const std::string_view> Row) {
     requireColumns(Row, 4);
@@ -397,10 +397,10 @@ ClickHouseBarSource::loadStoredIntervals(const std::string &SnapshotId) {
     Body.clear();
   }
   if (Body.empty()) {
-    Body = Client->query(
-        "SELECT DISTINCT secid, interval_sec FROM candles WHERE "
-        "snapshot_id = {snapshot_id:UUID} FORMAT TabSeparated",
-        {{"snapshot_id", SnapshotId}});
+    Body =
+        Client->query("SELECT DISTINCT secid, interval_sec FROM candles WHERE "
+                      "snapshot_id = {snapshot_id:UUID} FORMAT TabSeparated",
+                      {{"snapshot_id", SnapshotId}});
   }
   auto Loaded = std::make_shared<StoredIntervalsMap>();
   forEachTabSeparatedRow(Body, [&](std::span<const std::string_view> Row) {

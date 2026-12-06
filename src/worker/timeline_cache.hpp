@@ -64,9 +64,9 @@ public:
   // возвращает её сразу; если загрузка для того же ключа уже идёт в другом
   // потоке, ждёт её завершения и возвращает тот же результат (или пробрасывает
   // то же исключение), не запуская дублирующий запрос к источнику данных.
-  std::shared_ptr<const core::Timeline>
-  getOrLoad(const TimelineKey &Key,
-            const std::function<std::shared_ptr<const core::Timeline>()> &Loader);
+  std::shared_ptr<const core::Timeline> getOrLoad(
+      const TimelineKey &Key,
+      const std::function<std::shared_ptr<const core::Timeline>()> &Loader);
 
   // Число элементов в кэше.
   std::size_t size() const;

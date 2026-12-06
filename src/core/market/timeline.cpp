@@ -43,16 +43,16 @@ std::int64_t expectedStepsPerDay(Timeframe Tf) {
 std::vector<TradingDay> sliceCalendar(const std::vector<TradingDay> &Calendar,
                                       std::int32_t FromYmd,
                                       std::int32_t ToYmd) {
-  const auto Begin = std::lower_bound(
-      Calendar.begin(), Calendar.end(), FromYmd,
-      [](const TradingDay &Day, std::int32_t Ymd) {
-        return Day.Yyyymmdd < Ymd;
-      });
-  const auto End = std::upper_bound(
-      Begin, Calendar.end(), ToYmd,
-      [](std::int32_t Ymd, const TradingDay &Day) {
-        return Ymd < Day.Yyyymmdd;
-      });
+  const auto Begin =
+      std::lower_bound(Calendar.begin(), Calendar.end(), FromYmd,
+                       [](const TradingDay &Day, std::int32_t Ymd) {
+                         return Day.Yyyymmdd < Ymd;
+                       });
+  const auto End =
+      std::upper_bound(Begin, Calendar.end(), ToYmd,
+                       [](std::int32_t Ymd, const TradingDay &Day) {
+                         return Ymd < Day.Yyyymmdd;
+                       });
   return std::vector<TradingDay>(Begin, End);
 }
 
@@ -270,8 +270,7 @@ Timeline Timeline::loadWithWarmup(BarSource &BarSource,
     const auto Split = std::lower_bound(
         Series.begin(), Series.end(), FromMs,
         [](const Bar &B, std::int64_t T) { return B.TsOpenMs < T; });
-    HistoryBars[I].reserve(
-        static_cast<std::size_t>(Split - Series.begin()));
+    HistoryBars[I].reserve(static_cast<std::size_t>(Split - Series.begin()));
     for (auto It = Series.begin(); It != Split; ++It) {
       // INV-1: для истории до начала сессии допустимы только бары,
       // уже ставшие известными к FromMs.
@@ -305,9 +304,9 @@ Timeline Timeline::loadWithWarmup(BarSource &BarSource,
   const std::int64_t CurrentLookback =
       Start - daysFromCivil(WarmupFromYmd / 10000, WarmupFromYmd / 100 % 100,
                             WarmupFromYmd % 100);
-  std::int64_t Lookback = std::max(
-      CurrentLookback * 2,
-      (WarmupSteps + StepsPerDay - 1) / StepsPerDay * 7 / 5 + 10);
+  std::int64_t Lookback =
+      std::max(CurrentLookback * 2,
+               (WarmupSteps + StepsPerDay - 1) / StepsPerDay * 7 / 5 + 10);
   for (;;) {
     Lookback = std::min(Lookback, MaxLookback);
     const std::int32_t HistoryFromYmd = civilFromDays(Start - Lookback);
