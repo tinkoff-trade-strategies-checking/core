@@ -17,6 +17,7 @@ using core::TradingDay;
 using worker::QueryParams;
 
 constexpr const char *kSnap = "ec6b3c97-7036-56cf-ba4d-ec4e919e682d";
+constexpr const char *kSnap2 = "11111111-2222-3333-4444-555555555555";
 
 struct Call {
   std::string Sql;
@@ -56,7 +57,7 @@ struct Fixture {
             return CalendarRows;
           if (Sql.find("FROM securities") != std::string::npos)
             return "SBER\tФинансы\t1\t0.01\n";
-          if (Sql.find("SELECT DISTINCT secid, interval_sec FROM candles") !=
+          if (Sql.find("SELECT DISTINCT secid, interval_sec FROM") !=
               std::string::npos)
             return CandleCount == "0\n" ? "" : "SBER\t300\n";
           return BarRows;
@@ -71,6 +72,14 @@ struct Fixture {
         return true;
     }
     return false;
+  }
+  std::size_t countSql(const std::string &Part) const {
+    std::size_t Count = 0;
+    for (const auto &C : *Calls) {
+      if (C.Sql.find(Part) != std::string::npos)
+        ++Count;
+    }
+    return Count;
   }
   std::string param(const std::string &Name) const {
     for (const auto &[n, v] : Calls->back().Params) {
@@ -91,19 +100,44 @@ TEST(ClickHouseCalendarSource, ParsesTabSeparatedDays) {
   EXPECT_EQ(Days, Expected);
 }
 
-TEST(ClickHouseCalendarSource, RangeAndSnapshotGoAsParameters) {
+TEST(ClickHouseCalendarSource, SnapshotGoesAsParameterAndOrdersByDate) {
   Fixture F;
   auto Source = F.calendar();
   EXPECT_TRUE(Source.tradingDays(kSnap, 20261001, 20261130).empty());
   EXPECT_EQ(F.param("sid"), kSnap);
-  EXPECT_EQ(F.param("f"), "2026-10-01");
-  EXPECT_EQ(F.param("t"), "2026-11-30");
   const std::string &Sql = F.Calls->back().Sql;
   EXPECT_NE(Sql.find("{sid:UUID}"), std::string::npos);
-  EXPECT_NE(Sql.find("BETWEEN {f:Date} AND {t:Date}"), std::string::npos);
   EXPECT_NE(Sql.find("ORDER BY date"),
             std::string::npos); // INV-4: порядок задан явно
   EXPECT_NE(Sql.find("FORMAT TabSeparated"), std::string::npos);
+}
+
+TEST(ClickHouseCalendarSource, CachesReadyAndCalendarPerSnapshotInMemory) {
+  Fixture F;
+  F.CalendarRows =
+      "2026-09-30\t1\n2026-10-19\t1\n2026-10-24\t0\n2026-10-26\t1\n2026-11-02\t1\n";
+  auto Source = F.calendar();
+
+  const auto Oct = Source.tradingDays(kSnap, 20261001, 20261031);
+  const std::vector<TradingDay> ExpectedOct{
+      {20261019, true}, {20261024, false}, {20261026, true}};
+  EXPECT_EQ(Oct, ExpectedOct);
+  EXPECT_EQ(F.countSql("FROM snapshots_ready"), 1u);
+  EXPECT_EQ(F.countSql("FROM trading_calendar"), 1u);
+
+  // Повторные запросы разных диапазонов того же снапшота не ходят в ClickHouse.
+  const auto Sep = Source.tradingDays(kSnap, 20260901, 20260930);
+  EXPECT_EQ(Sep, (std::vector<TradingDay>{{20260930, true}}));
+  const auto Nov = Source.tradingDays(kSnap, 20261101, 20261130);
+  EXPECT_EQ(Nov, (std::vector<TradingDay>{{20261102, true}}));
+  EXPECT_TRUE(Source.tradingDays(kSnap, 20261020, 20261023).empty());
+  EXPECT_EQ(F.countSql("FROM snapshots_ready"), 1u);
+  EXPECT_EQ(F.countSql("FROM trading_calendar"), 1u);
+
+  // Другой снапшот загружается отдельно.
+  (void)Source.tradingDays(kSnap2, 20261001, 20261031);
+  EXPECT_EQ(F.countSql("FROM snapshots_ready"), 2u);
+  EXPECT_EQ(F.countSql("FROM trading_calendar"), 2u);
 }
 
 TEST(ClickHouseCalendarSource, SnapshotMustBeReady) {
@@ -130,7 +164,7 @@ TEST(ClickHouseCalendarSource, EmptyOrInvertedRange) {
   EXPECT_TRUE(Source.tradingDays(kSnap, 20261031, 20261001).empty());
   EXPECT_FALSE(F.usedSql("FROM trading_calendar"));
   F.ReadySnapshots = "0\n";
-  EXPECT_THROW(Source.tradingDays(kSnap, 20261031, 20261001),
+  EXPECT_THROW(Source.tradingDays(kSnap2, 20261031, 20261001),
                core::SnapshotNotFound);
 }
 
@@ -161,9 +195,6 @@ TEST(ClickHouseCalendarSource, RejectsBadServerData) {
   EXPECT_THROW(Source.tradingDays(kSnap, 20261001, 20261031),
                core::MarketDataError);
   F.CalendarRows = "2026-10-20\t1\n2026-10-19\t1\n"; // не по возрастанию
-  EXPECT_THROW(Source.tradingDays(kSnap, 20261001, 20261031),
-               core::MarketDataError);
-  F.CalendarRows = "2026-09-01\t1\n"; // вне диапазона
   EXPECT_THROW(Source.tradingDays(kSnap, 20261001, 20261031),
                core::MarketDataError);
   F.CalendarRows = "2026-10-19\t1"; // оборванный ответ

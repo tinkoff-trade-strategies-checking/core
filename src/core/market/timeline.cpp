@@ -22,6 +22,40 @@ bool validYmd(std::int32_t Ymd) {
   return Ymd >= 10000 && M >= 1 && M <= 12 && D >= 1 && D <= 31;
 }
 
+std::int64_t expectedStepsPerDay(Timeframe Tf) {
+  switch (Tf) {
+  case Timeframe::M1:
+    return 300;
+  case Timeframe::M5:
+    return 60;
+  case Timeframe::M10:
+    return 30;
+  case Timeframe::M15:
+    return 20;
+  case Timeframe::H1:
+    return 7;
+  case Timeframe::D1:
+    return 1;
+  }
+  return 1;
+}
+
+std::vector<TradingDay> sliceCalendar(const std::vector<TradingDay> &Calendar,
+                                      std::int32_t FromYmd,
+                                      std::int32_t ToYmd) {
+  const auto Begin = std::lower_bound(
+      Calendar.begin(), Calendar.end(), FromYmd,
+      [](const TradingDay &Day, std::int32_t Ymd) {
+        return Day.Yyyymmdd < Ymd;
+      });
+  const auto End = std::upper_bound(
+      Begin, Calendar.end(), ToYmd,
+      [](std::int32_t Ymd, const TradingDay &Day) {
+        return Ymd < Day.Yyyymmdd;
+      });
+  return std::vector<TradingDay>(Begin, End);
+}
+
 } // namespace
 
 Timeline Timeline::build(std::vector<Instrument> Instruments,
@@ -166,30 +200,129 @@ Timeline Timeline::loadWithWarmup(BarSource &BarSource,
                                   Timeframe Timeframe, std::int32_t FromYmd,
                                   std::int32_t ToYmd,
                                   std::int64_t WarmupSteps) {
-  Timeline Result = load(BarSource, CalendarSource, SnapshotId, Instruments,
-                         Timeframe, FromYmd, ToYmd);
-  if (WarmupSteps <= 0 || Result.totalSteps() == 0)
+  if (!validYmd(FromYmd) || !validYmd(ToYmd) || FromYmd > ToYmd) {
+    throw std::invalid_argument("Timeline::load: неверный диапазон дат");
+  }
+  if (WarmupSteps <= 0) {
+    return load(BarSource, CalendarSource, SnapshotId, std::move(Instruments),
+                Timeframe, FromYmd, ToYmd);
+  }
+  const std::int64_t Start =
+      daysFromCivil(FromYmd / 10000, FromYmd / 100 % 100, FromYmd % 100);
+  // Не раньше 1970-01-01: даты хранилища (ClickHouse Date) начинаются с неё.
+  const std::int64_t MaxLookback = std::min(kMaxWarmupLookbackDays, Start);
+  if (MaxLookback <= 0) {
+    return load(BarSource, CalendarSource, SnapshotId, std::move(Instruments),
+                Timeframe, FromYmd, ToYmd);
+  }
+
+  const std::int32_t MinYmd = civilFromDays(Start - MaxLookback);
+  const std::int32_t DayBeforeFromYmd = civilFromDays(Start - 1);
+  const std::vector<TradingDay> FullCalendar =
+      CalendarSource.tradingDays(SnapshotId, MinYmd, ToYmd);
+
+  // По торговому календарю вычисляем точную стартовую дату прогрева и
+  // загружаем [WarmupFromYmd, ToYmd] одним батч-запросом к BarSource.
+  std::vector<std::int32_t> TradingDaysBefore;
+  TradingDaysBefore.reserve(FullCalendar.size());
+  for (const TradingDay &Day : FullCalendar) {
+    if (Day.Yyyymmdd >= FromYmd)
+      break;
+    if (Day.IsTrading)
+      TradingDaysBefore.push_back(Day.Yyyymmdd);
+  }
+
+  const std::int64_t EstStepsPerDay = expectedStepsPerDay(Timeframe);
+  constexpr std::int64_t kSafetyTradingDays = 5;
+  const std::int64_t NeededTradingDays =
+      (WarmupSteps + EstStepsPerDay - 1) / EstStepsPerDay + kSafetyTradingDays;
+  const std::int32_t WarmupFromYmd =
+      TradingDaysBefore.size() >= static_cast<std::size_t>(NeededTradingDays)
+          ? TradingDaysBefore[TradingDaysBefore.size() -
+                              static_cast<std::size_t>(NeededTradingDays)]
+          : MinYmd;
+
+  const std::int32_t Interval = intervalSeconds(Timeframe);
+  const std::int64_t IntervalMs = static_cast<std::int64_t>(Interval) * 1000;
+  const std::int64_t FromMs = moscowDayStartMs(FromYmd);
+  const std::int32_t NextYmd = civilFromDays(
+      daysFromCivil(ToYmd / 10000, ToYmd / 100 % 100, ToYmd % 100) + 1);
+
+  BarBatchRequest Request;
+  Request.SnapshotId = SnapshotId;
+  Request.IntervalSec = Interval;
+  Request.FromMs = moscowDayStartMs(WarmupFromYmd);
+  Request.ToMs = moscowDayStartMs(NextYmd);
+  Request.Secids.reserve(Instruments.size());
+  for (const Instrument &Instrument : Instruments) {
+    Request.Secids.push_back(Instrument.Ticker);
+  }
+  const std::vector<std::vector<Bar>> AllBars = BarSource.loadBatch(Request);
+  if (AllBars.size() != Instruments.size()) {
+    throw std::invalid_argument(
+        "Timeline: число серий баров не равно числу бумаг");
+  }
+
+  std::vector<std::vector<Bar>> HistoryBars(Instruments.size());
+  std::vector<std::vector<Bar>> MainBars(Instruments.size());
+  for (std::size_t I = 0; I < AllBars.size(); ++I) {
+    const auto &Series = AllBars[I];
+    const auto Split = std::lower_bound(
+        Series.begin(), Series.end(), FromMs,
+        [](const Bar &B, std::int64_t T) { return B.TsOpenMs < T; });
+    HistoryBars[I].reserve(
+        static_cast<std::size_t>(Split - Series.begin()));
+    for (auto It = Series.begin(); It != Split; ++It) {
+      // INV-1: для истории до начала сессии допустимы только бары,
+      // уже ставшие известными к FromMs.
+      if (It->AvailableAtMs <= FromMs)
+        HistoryBars[I].push_back(*It);
+    }
+    MainBars[I].assign(Split, Series.end());
+  }
+
+  Timeline Result = buildWithInterval(
+      Instruments, MainBars, sliceCalendar(FullCalendar, FromYmd, ToYmd),
+      IntervalMs);
+  if (Result.totalSteps() == 0)
     return Result; // пустой период - ошибка вызывающего
+
+  const Timeline InitialHistory = buildWithInterval(
+      Instruments, HistoryBars,
+      sliceCalendar(FullCalendar, WarmupFromYmd, DayBeforeFromYmd), IntervalMs);
+  if (InitialHistory.totalSteps() >= WarmupSteps || WarmupFromYmd <= MinYmd) {
+    return Result.withWarmup(InitialHistory, WarmupSteps);
+  }
+
+  // Запасной путь: если фактическое число шагов в день ниже консервативной
+  // оценки (например, длительный простой бумаги), расширяем окно истории вдвое.
   const std::int64_t StepsPerDay =
       Result.TradingDays > 0
           ? std::max<std::int64_t>(
                 1, (Result.totalSteps() + Result.TradingDays - 1) /
                        Result.TradingDays)
           : 1;
-  const std::int64_t Start =
-      daysFromCivil(FromYmd / 10000, FromYmd / 100 % 100, FromYmd % 100);
-  // Не раньше 1970-01-01: даты хранилища (ClickHouse Date) начинаются с неё.
-  const std::int64_t MaxLookback = std::min(kMaxWarmupLookbackDays, Start);
-  if (MaxLookback <= 0)
-    return Result;
-  // Торговых дней в календарной неделе 5 из 7; запас 10 дней - на праздники.
-  std::int64_t Lookback =
-      (WarmupSteps + StepsPerDay - 1) / StepsPerDay * 7 / 5 + 10;
+  const std::int64_t CurrentLookback =
+      Start - daysFromCivil(WarmupFromYmd / 10000, WarmupFromYmd / 100 % 100,
+                            WarmupFromYmd % 100);
+  std::int64_t Lookback = std::max(
+      CurrentLookback * 2,
+      (WarmupSteps + StepsPerDay - 1) / StepsPerDay * 7 / 5 + 10);
   for (;;) {
     Lookback = std::min(Lookback, MaxLookback);
-    const Timeline History =
-        load(BarSource, CalendarSource, SnapshotId, Instruments, Timeframe,
-             civilFromDays(Start - Lookback), civilFromDays(Start - 1));
+    const std::int32_t HistoryFromYmd = civilFromDays(Start - Lookback);
+    BarBatchRequest FallbackReq;
+    FallbackReq.SnapshotId = SnapshotId;
+    FallbackReq.IntervalSec = Interval;
+    FallbackReq.FromMs = moscowDayStartMs(HistoryFromYmd);
+    FallbackReq.ToMs = FromMs;
+    FallbackReq.Secids = Request.Secids;
+    const std::vector<std::vector<Bar>> FallbackBars =
+        BarSource.loadBatch(FallbackReq);
+    const Timeline History = buildWithInterval(
+        Instruments, FallbackBars,
+        sliceCalendar(FullCalendar, HistoryFromYmd, DayBeforeFromYmd),
+        IntervalMs);
     if (History.totalSteps() >= WarmupSteps || Lookback >= MaxLookback) {
       return Result.withWarmup(History, WarmupSteps);
     }

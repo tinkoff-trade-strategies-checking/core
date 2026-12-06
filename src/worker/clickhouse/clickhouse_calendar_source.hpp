@@ -2,7 +2,10 @@
 
 #include <cstdint>
 #include <memory>
+#include <shared_mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "clickhouse/clickhouse_client.hpp"
@@ -14,6 +17,9 @@ namespace worker {
 // (ФТ-3, ФТ-5).
 //  - читаются только версии из `snapshots_ready`, иначе SnapshotNotFound
 //  (INV-5);
+//  - неизменяемые данные снапшота (готовность и полный торговый календарь)
+//  кэшируются в памяти по `snapshot_id` (INV-5), а диапазон `[FromYmd, ToYmd]`
+//  фильтруется в памяти;
 //  - даты - дни по Москве (yyyymmdd), как хранит импортёр; порядок строго по
 //  дате (INV-4);
 //  - дубликат даты в данных - MarketDataError, молча выбирать одну из строк
@@ -36,7 +42,16 @@ public:
                                             std::int32_t ToYmd) override;
 
 private:
+  void requireReadySnapshot(const std::string &SnapshotId);
+  std::shared_ptr<const std::vector<core::TradingDay>>
+  loadSnapshotCalendar(const std::string &SnapshotId);
+
   std::unique_ptr<ClickHouseClient> Client;
+  mutable std::shared_mutex CacheMutex;
+  std::unordered_set<std::string> ReadySnapshots;
+  std::unordered_map<std::string,
+                     std::shared_ptr<const std::vector<core::TradingDay>>>
+      CalendarBySnapshot;
 };
 
 } // namespace worker

@@ -184,5 +184,133 @@ TEST(TimelineWarmup, DefaultWarmup200Bars) {
   EXPECT_EQ(T.totalSteps(), 45);
 }
 
+TEST(TimelineWarmup, SingleBatchQueryForDailyAndIntraday) {
+  struct CountingBarSource final : BarSource {
+    InMemoryBarSource &Inner;
+    int BatchCalls = 0;
+    explicit CountingBarSource(InMemoryBarSource &S) : Inner(S) {}
+    std::vector<Bar> load(const BarRequest &Request) override {
+      return Inner.load(Request);
+    }
+    std::vector<std::vector<Bar>>
+    loadBatch(const BarBatchRequest &Request) override {
+      ++BatchCalls;
+      return Inner.loadBatch(Request);
+    }
+    Security security(const std::string &SnapshotId,
+                      const std::string &Secid) override {
+      return Inner.security(SnapshotId, Secid);
+    }
+  };
+
+  constexpr std::int64_t kDayMs = 86'400'000;
+  constexpr std::int64_t kM5Ms = 300'000;
+  const Instrument Inst{"A", "WARM", 10, Decimal::parse("0.01")};
+  const Security Sec{"WARM", "Finance", 10, Decimal::parse("0.01")};
+  InMemoryBarSource Bars;
+  InMemoryCalendarSource Cal;
+  std::vector<Bar> DailySeries;
+  std::vector<Bar> M5Series;
+  std::vector<TradingDay> Days;
+  const std::int64_t StartDay = daysFromCivil(2023, 1, 1);
+  std::int64_t Offset = 0;
+  std::int32_t PeriodFromYmd = 0;
+  std::int32_t PeriodToYmd = 0;
+  for (int I = 0; I < 230; ++I) {
+    while ((StartDay + Offset + 4) % 7 >= 5)
+      ++Offset;
+    const std::int32_t Ymd = civilFromDays(StartDay + Offset);
+    ++Offset;
+    if (I == 210)
+      PeriodFromYmd = Ymd;
+    if (I == 229)
+      PeriodToYmd = Ymd;
+    const std::int64_t DayStart = moscowDayStartMs(Ymd);
+    Bar D;
+    D.TsOpenMs = DayStart;
+    D.AvailableAtMs = DayStart + kDayMs;
+    D.Open = D.High = D.Low = D.Close = Decimal::fromUnits(100 + I);
+    D.Volume = 1000;
+    DailySeries.push_back(D);
+
+    // 80 5-минутных баров в день (реалистичная дневная сессия MOEX).
+    for (int J = 0; J < 80; ++J) {
+      Bar M;
+      M.TsOpenMs = DayStart + static_cast<std::int64_t>(J) * kM5Ms;
+      M.AvailableAtMs = M.TsOpenMs + kM5Ms;
+      M.Open = M.High = M.Low = M.Close = Decimal::fromUnits(100 + I);
+      M.Volume = 100;
+      M5Series.push_back(M);
+    }
+    Days.push_back(TradingDay{Ymd, true});
+  }
+  Bars.addSecurity("snap-single", Sec);
+  Bars.addSeries("snap-single", "WARM", intervalSeconds(Timeframe::D1),
+                 DailySeries);
+  Bars.addSeries("snap-single", "WARM", intervalSeconds(Timeframe::M5),
+                 M5Series);
+  Cal.add("snap-single", Days);
+
+  CountingBarSource CounterD1(Bars);
+  const Timeline TD1 = Timeline::loadWithWarmup(
+      CounterD1, Cal, "snap-single", {Inst}, Timeframe::D1, PeriodFromYmd,
+      PeriodToYmd, Timeline::kDefaultWarmupBars);
+  EXPECT_EQ(CounterD1.BatchCalls, 1);
+  EXPECT_EQ(TD1.warmupSteps(), 200);
+  EXPECT_EQ(TD1.totalSteps(), 20);
+
+  CountingBarSource CounterM5(Bars);
+  const Timeline TM5 = Timeline::loadWithWarmup(
+      CounterM5, Cal, "snap-single", {Inst}, Timeframe::M5, PeriodFromYmd,
+      PeriodToYmd, Timeline::kDefaultWarmupBars);
+  EXPECT_EQ(CounterM5.BatchCalls, 1);
+  EXPECT_EQ(TM5.warmupSteps(), 200);
+  EXPECT_EQ(TM5.totalSteps(), 20 * 80);
+}
+
+TEST(TimelineWarmup, SparseIntradayFallsBackToFullWarmup) {
+  constexpr std::int64_t kM5Ms = 300'000;
+  const Instrument Inst{"A", "SPARSE", 10, Decimal::parse("0.01")};
+  const Security Sec{"SPARSE", "Finance", 10, Decimal::parse("0.01")};
+  InMemoryBarSource Bars;
+  InMemoryCalendarSource Cal;
+  std::vector<Bar> Series;
+  std::vector<TradingDay> Days;
+  const std::int64_t StartDay = daysFromCivil(2024, 1, 1);
+  std::int64_t Offset = 0;
+  std::int32_t PeriodFromYmd = 0;
+  std::int32_t PeriodToYmd = 0;
+  // По 1 пятиминутному бару в день на протяжении 40 торговых дней:
+  // начальной оценки (60 баров/день) не хватит на 25 баров прогрева,
+  // должен сработать запасной цикл расширения окна.
+  for (int I = 0; I < 40; ++I) {
+    while ((StartDay + Offset + 4) % 7 >= 5)
+      ++Offset;
+    const std::int32_t Ymd = civilFromDays(StartDay + Offset);
+    ++Offset;
+    if (I == 30)
+      PeriodFromYmd = Ymd;
+    if (I == 39)
+      PeriodToYmd = Ymd;
+    Bar B;
+    B.TsOpenMs = moscowDayStartMs(Ymd);
+    B.AvailableAtMs = B.TsOpenMs + kM5Ms;
+    B.Open = B.High = B.Low = B.Close = Decimal::fromUnits(100 + I);
+    B.Volume = 100;
+    Series.push_back(B);
+    Days.push_back(TradingDay{Ymd, true});
+  }
+  Bars.addSecurity("snap-sparse", Sec);
+  Bars.addSeries("snap-sparse", "SPARSE", intervalSeconds(Timeframe::M5),
+                 Series);
+  Cal.add("snap-sparse", Days);
+
+  const Timeline T =
+      Timeline::loadWithWarmup(Bars, Cal, "snap-sparse", {Inst}, Timeframe::M5,
+                               PeriodFromYmd, PeriodToYmd, 25);
+  EXPECT_EQ(T.warmupSteps(), 25);
+  EXPECT_EQ(T.totalSteps(), 10);
+}
+
 } // namespace
 } // namespace core

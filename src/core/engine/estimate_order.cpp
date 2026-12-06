@@ -21,6 +21,11 @@ OrderEstimate estimateOrder(const SessionSpec &Spec,
                     std::numeric_limits<std::int64_t>::max());
 
   OrderEstimate Out;
+  Out.AvailableCash = Result.Engine.portfolio().cash();
+  if (Order.Instrument >= 0 &&
+      static_cast<std::size_t>(Order.Instrument) < Spec.Instruments.size()) {
+    Out.PositionLots = Result.Engine.portfolio().lots(Order.Instrument);
+  }
   if (Result.Status != SessionStatus::Running) {
     Out.Check = Validation{false, Reason::SessionNotActive, ""};
     return Out;

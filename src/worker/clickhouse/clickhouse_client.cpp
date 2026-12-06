@@ -3,6 +3,7 @@
 #include <curl/curl.h>
 
 #include <cctype>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -207,63 +208,104 @@ std::string CurlClickHouseClient::query(const std::string &Sql,
   return Response;
 }
 
-std::vector<std::vector<std::string>>
-parseTabSeparated(const std::string &Body) {
-  std::vector<std::vector<std::string>> Rows;
+namespace {
+
+std::string unescapeTabField(std::string_view Raw) {
+  std::string Out;
+  Out.reserve(Raw.size());
+  for (std::size_t I = 0; I < Raw.size(); ++I) {
+    const char C = Raw[I];
+    if (C == '\\' && I + 1 < Raw.size()) {
+      const char N = Raw[++I];
+      switch (N) {
+      case 't':
+        Out.push_back('\t');
+        break;
+      case 'n':
+        Out.push_back('\n');
+        break;
+      case 'r':
+        Out.push_back('\r');
+        break;
+      case 'b':
+        Out.push_back('\b');
+        break;
+      case 'f':
+        Out.push_back('\f');
+        break;
+      case 'a':
+        Out.push_back('\a');
+        break;
+      case 'v':
+        Out.push_back('\v');
+        break;
+      case '0':
+        Out.push_back('\0');
+        break;
+      default:
+        Out.push_back(N);
+        break; // \\ \' и прочее
+      }
+    } else {
+      Out.push_back(C);
+    }
+  }
+  return Out;
+}
+
+} // namespace
+
+void forEachTabSeparatedRow(
+    std::string_view Body,
+    const std::function<void(std::span<const std::string_view>)> &Callback) {
   if (Body.empty())
-    return Rows;
+    return;
   // Каждая строка ответа заканчивается \n; иначе ответ оборван, и последняя
   // строка может быть неполной.
   if (Body.back() != '\n')
     throw ClickHouseError(
         "ClickHouse: ответ оборван (нет завершающего перевода строки)");
-  std::vector<std::string> Row;
-  std::string Field;
+
+  std::vector<std::string_view> Row;
+  Row.reserve(16);
+  std::deque<std::string> Unescaped;
+  std::size_t FieldStart = 0;
+  bool HasEscape = false;
   for (std::size_t I = 0; I < Body.size(); ++I) {
     const char C = Body[I];
-    if (C == '\t') {
-      Row.push_back(std::move(Field));
-      Field.clear();
-    } else if (C == '\n') {
-      Row.push_back(std::move(Field));
-      Field.clear();
-      Rows.push_back(std::move(Row));
-      Row.clear();
-    } else if (C == '\\' && I + 1 < Body.size()) {
-      const char N = Body[++I];
-      switch (N) {
-      case 't':
-        Field.push_back('\t');
-        break;
-      case 'n':
-        Field.push_back('\n');
-        break;
-      case 'r':
-        Field.push_back('\r');
-        break;
-      case 'b':
-        Field.push_back('\b');
-        break;
-      case 'f':
-        Field.push_back('\f');
-        break;
-      case 'a':
-        Field.push_back('\a');
-        break;
-      case 'v':
-        Field.push_back('\v');
-        break;
-      case '0':
-        Field.push_back('\0');
-        break;
-      default:
-        Field.push_back(N);
-        break; // \\ \' и прочее
+    if (C == '\t' || C == '\n') {
+      const std::string_view Raw(Body.data() + FieldStart, I - FieldStart);
+      if (!HasEscape) {
+        Row.push_back(Raw);
+      } else {
+        Unescaped.push_back(unescapeTabField(Raw));
+        Row.push_back(Unescaped.back());
       }
-    } else {
-      Field.push_back(C);
+      HasEscape = false;
+      FieldStart = I + 1;
+      if (C == '\n') {
+        Callback(Row);
+        Row.clear();
+        if (!Unescaped.empty())
+          Unescaped.clear();
+      }
+    } else if (C == '\\' && I + 1 < Body.size()) {
+      HasEscape = true;
+      ++I;
     }
   }
+}
+
+std::vector<std::vector<std::string>>
+parseTabSeparated(const std::string &Body) {
+  std::vector<std::vector<std::string>> Rows;
+  forEachTabSeparatedRow(Body, [&](std::span<const std::string_view> Row) {
+    std::vector<std::string> Out;
+    Out.reserve(Row.size());
+    for (const std::string_view Field : Row)
+      Out.emplace_back(Field);
+    Rows.push_back(std::move(Out));
+  });
   return Rows;
 }
 

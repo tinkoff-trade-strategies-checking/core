@@ -54,6 +54,9 @@ TEST(WorkerEstimateOrder, MarketAndLimitViaRpc) {
   EXPECT_GT(d(MarketResp.required_cash()), d(MarketResp.amount()));
   EXPECT_GT(d(MarketResp.amount_pct()), core::Decimal::zero());
   EXPECT_GE(d(MarketResp.required_cash_pct()), d(MarketResp.amount_pct()));
+  EXPECT_TRUE(MarketResp.has_available_cash());
+  EXPECT_EQ(d(MarketResp.available_cash()), d(Req.market().initial_cash()));
+  EXPECT_EQ(MarketResp.position_lots(), 0);
 
   // Лимитная заявка на покупку: оценка по close последнего бара.
   Order->set_type(pb::LIMIT);

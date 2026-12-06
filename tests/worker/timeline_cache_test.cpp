@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -600,4 +602,98 @@ TEST(TimelineCache, SkipsEntryExceedingMaxBars) {
   EXPECT_EQ(Cache.size(), 0U);
   EXPECT_EQ(Cache.totalBars(), 0U);
   EXPECT_EQ(Cache.get(K1), nullptr);
+}
+
+TEST(TimelineCache, GetOrLoadCoalescesConcurrentRequestsForSameKey) {
+  const auto Tl = makeSampleTimeline();
+  worker::TimelineCache Cache(8);
+  const auto Key = sampleKey("singleflight-ok");
+
+  std::promise<void> LoaderEntered;
+  std::promise<void> ReleaseLoader;
+  auto ReleaseFuture = ReleaseLoader.get_future().share();
+  std::atomic<int> LoaderCalls{0};
+
+  constexpr int kThreads = 8;
+  std::vector<std::shared_ptr<const core::Timeline>> Results(kThreads);
+  std::vector<std::thread> Threads;
+  Threads.reserve(kThreads);
+  for (int I = 0; I < kThreads; ++I) {
+    Threads.emplace_back([&, I]() {
+      Results[static_cast<std::size_t>(I)] = Cache.getOrLoad(Key, [&]() {
+        const int CallNum = ++LoaderCalls;
+        if (CallNum == 1) {
+          LoaderEntered.set_value();
+        }
+        ReleaseFuture.wait();
+        return Tl;
+      });
+    });
+  }
+
+  // Ждём, пока лидер войдёт в loader, даём остальным потокам встать в ожидание.
+  LoaderEntered.get_future().wait();
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  ReleaseLoader.set_value();
+
+  for (auto &T : Threads) {
+    T.join();
+  }
+
+  EXPECT_EQ(LoaderCalls.load(), 1);
+  EXPECT_EQ(Cache.size(), 1U);
+  for (const auto &Res : Results) {
+    EXPECT_EQ(Res.get(), Tl.get());
+  }
+}
+
+TEST(TimelineCache, GetOrLoadPropagatesExceptionAndClearsInFlight) {
+  const auto Tl = makeSampleTimeline();
+  worker::TimelineCache Cache(8);
+  const auto Key = sampleKey("singleflight-err");
+
+  std::promise<void> LoaderEntered;
+  std::promise<void> ReleaseLoader;
+  auto ReleaseFuture = ReleaseLoader.get_future().share();
+  std::atomic<int> LoaderCalls{0};
+  std::atomic<int> CaughtErrors{0};
+
+  constexpr int kThreads = 4;
+  std::vector<std::thread> Threads;
+  Threads.reserve(kThreads);
+  for (int I = 0; I < kThreads; ++I) {
+    Threads.emplace_back([&]() {
+      try {
+        (void)Cache.getOrLoad(Key, [&]() -> std::shared_ptr<const core::Timeline> {
+          const int CallNum = ++LoaderCalls;
+          if (CallNum == 1) {
+            LoaderEntered.set_value();
+          }
+          ReleaseFuture.wait();
+          throw std::runtime_error("boom");
+        });
+      } catch (const std::runtime_error &Ex) {
+        if (std::string(Ex.what()) == "boom") {
+          ++CaughtErrors;
+        }
+      }
+    });
+  }
+
+  LoaderEntered.get_future().wait();
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  ReleaseLoader.set_value();
+
+  for (auto &T : Threads) {
+    T.join();
+  }
+
+  EXPECT_EQ(LoaderCalls.load(), 1);
+  EXPECT_EQ(CaughtErrors.load(), kThreads);
+  EXPECT_EQ(Cache.size(), 0U);
+
+  // Повторный вызов после ошибки должен нормально загрузить и закэшировать.
+  const auto Retry = Cache.getOrLoad(Key, [&]() { return Tl; });
+  EXPECT_EQ(Retry.get(), Tl.get());
+  EXPECT_EQ(Cache.size(), 1U);
 }

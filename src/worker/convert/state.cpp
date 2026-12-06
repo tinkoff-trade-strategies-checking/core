@@ -419,6 +419,8 @@ void toProto(const core::OrderEstimate &Estimate,
   if (Estimate.ResolvedOrder)
     specToProto(*Estimate.ResolvedOrder, Timeline,
                 Out->mutable_resolved_order());
+  core::toProto(Estimate.AvailableCash, Out->mutable_available_cash());
+  Out->set_position_lots(Estimate.PositionLots);
 }
 
 } // namespace worker

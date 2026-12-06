@@ -142,37 +142,33 @@ loadTimeline(Context &Context, const pb::MarketSpec &Market) {
       .WarmupBars = Market.warmup_bars(),
   };
 
-  if (Context.Cache != nullptr) {
-    if (auto Cached = Context.Cache->get(Key)) {
-      return Cached;
+  auto Load = [&]() -> std::shared_ptr<const core::Timeline> {
+    for (const core::Instrument &Inst : Instruments) {
+      const core::Security Sec =
+          Context.Bars.security(Market.snapshot_id(), Inst.Ticker);
+      if (Sec.LotSize != Inst.LotSize || Sec.PriceStep != Inst.PriceStep) {
+        throw core::SecurityParamsMismatch(
+            "параметры инструмента " + Inst.Ticker +
+            " не совпадают со снапшотом (securities): ожидалось lot_size=" +
+            std::to_string(Sec.LotSize) +
+            ", price_step=" + Sec.PriceStep.toString() +
+            "; передано lot_size=" + std::to_string(Inst.LotSize) +
+            ", price_step=" + Inst.PriceStep.toString());
+      }
     }
-  }
 
-  for (const core::Instrument &Inst : Instruments) {
-    const core::Security Sec =
-        Context.Bars.security(Market.snapshot_id(), Inst.Ticker);
-    if (Sec.LotSize != Inst.LotSize || Sec.PriceStep != Inst.PriceStep) {
-      throw core::SecurityParamsMismatch(
-          "параметры инструмента " + Inst.Ticker +
-          " не совпадают со снапшотом (securities): ожидалось lot_size=" +
-          std::to_string(Sec.LotSize) +
-          ", price_step=" + Sec.PriceStep.toString() +
-          "; передано lot_size=" + std::to_string(Inst.LotSize) +
-          ", price_step=" + Inst.PriceStep.toString());
-    }
-  }
-
-  core::Timeline Timeline = core::Timeline::loadWithWarmup(
-      Context.Bars, Context.Calendar, Key.SnapshotId, std::move(Instruments),
-      Key.Timeframe, Key.FromYmd, Key.ToYmd, Key.WarmupBars);
-  if (Timeline.totalSteps() == 0)
-    throw core::SnapshotNotFound("в снапшоте нет баров за период");
-  auto Ptr = std::make_shared<const core::Timeline>(std::move(Timeline));
+    core::Timeline Timeline = core::Timeline::loadWithWarmup(
+        Context.Bars, Context.Calendar, Key.SnapshotId, Instruments,
+        Key.Timeframe, Key.FromYmd, Key.ToYmd, Key.WarmupBars);
+    if (Timeline.totalSteps() == 0)
+      throw core::SnapshotNotFound("в снапшоте нет баров за период");
+    return std::make_shared<const core::Timeline>(std::move(Timeline));
+  };
 
   if (Context.Cache != nullptr) {
-    Context.Cache->put(Key, Ptr);
+    return Context.Cache->getOrLoad(Key, Load);
   }
-  return Ptr;
+  return Load();
 }
 
 std::optional<core::BenchmarkSeries> loadBenchmark(Context &Context,
@@ -193,21 +189,18 @@ std::optional<core::BenchmarkSeries> loadBenchmark(Context &Context,
       .WarmupBars = 0,
   };
   try {
-    std::shared_ptr<const core::Timeline> Ptr;
-    if (Context.Cache != nullptr) {
-      Ptr = Context.Cache->get(Key);
-    }
-    if (!Ptr) {
+    auto Load = [&]() -> std::shared_ptr<const core::Timeline> {
       core::Timeline Timeline = core::Timeline::load(
           Context.Bars, Context.Calendar, Key.SnapshotId, {Index},
           core::Timeframe::D1, Key.FromYmd, Key.ToYmd);
       if (Timeline.totalSteps() == 0)
-        return std::nullopt;
-      Ptr = std::make_shared<const core::Timeline>(std::move(Timeline));
-      if (Context.Cache != nullptr) {
-        Context.Cache->put(Key, Ptr);
-      }
-    }
+        return nullptr;
+      return std::make_shared<const core::Timeline>(std::move(Timeline));
+    };
+    const std::shared_ptr<const core::Timeline> Ptr =
+        Context.Cache != nullptr ? Context.Cache->getOrLoad(Key, Load) : Load();
+    if (!Ptr)
+      return std::nullopt;
     core::BenchmarkSeries Series;
     Series.FirstOpen = Ptr->barsAt(0).front().Open;
     for (std::int64_t Step = 0; Step < Ptr->totalSteps(); ++Step) {
