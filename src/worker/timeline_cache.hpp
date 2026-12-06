@@ -1,7 +1,10 @@
 #pragma once
 
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -57,6 +60,14 @@ public:
   // вытесняет LRU. Шкала с totalBars() > maxBars() в кэш не помещается.
   void put(TimelineKey Key, std::shared_ptr<const core::Timeline> Timeline);
 
+  // Потокобезопасная загрузка с singleflight/coalescing: если шкала уже в кэше,
+  // возвращает её сразу; если загрузка для того же ключа уже идёт в другом
+  // потоке, ждёт её завершения и возвращает тот же результат (или пробрасывает
+  // то же исключение), не запуская дублирующий запрос к источнику данных.
+  std::shared_ptr<const core::Timeline> getOrLoad(
+      const TimelineKey &Key,
+      const std::function<std::shared_ptr<const core::Timeline>()> &Loader);
+
   // Число элементов в кэше.
   std::size_t size() const;
 
@@ -85,9 +96,18 @@ private:
     std::shared_ptr<const core::Timeline> Timeline;
     std::size_t Bars = 0;
   };
+  struct InFlight {
+    std::mutex Mutex;
+    std::condition_variable Cv;
+    bool Done = false;
+    std::shared_ptr<const core::Timeline> Result;
+    std::exception_ptr Error;
+  };
   using PrevDayKey = std::pair<std::string, std::int32_t>;
   using PrevDayItem = std::pair<PrevDayKey, std::int32_t>;
 
+  void putLocked(TimelineKey Key,
+                 std::shared_ptr<const core::Timeline> Timeline);
   void evictWhileOverLimit();
 
   const std::size_t Capacity;
@@ -95,6 +115,7 @@ private:
   mutable std::mutex Mutex;
   std::list<Entry> Items;
   std::map<TimelineKey, std::list<Entry>::iterator> Index;
+  std::map<TimelineKey, std::shared_ptr<InFlight>> InFlightLoads;
   std::size_t TotalBars = 0;
   std::list<PrevDayItem> PrevDays;
   std::map<PrevDayKey, std::list<PrevDayItem>::iterator> PrevDayIndex;

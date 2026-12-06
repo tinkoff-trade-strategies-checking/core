@@ -1,6 +1,8 @@
 #include "clickhouse/clickhouse_calendar_source.hpp"
 
+#include <algorithm>
 #include <charconv>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -39,15 +41,10 @@ bool isValidYmd(std::int32_t Ymd) {
   return D <= kDays[M - 1] + (M == 2 && isLeap(Y) ? 1 : 0);
 }
 
-std::string formatDate(std::int32_t Ymd) {
+void validateYmd(std::int32_t Ymd) {
   if (!isValidYmd(Ymd))
     throw std::invalid_argument("неверная дата календаря: " +
                                 std::to_string(Ymd));
-  const std::string Digits = std::to_string(
-      Ymd); // ровно 8 цифр: год >= 1000 не гарантирован, добиваем нулями
-  const std::string Padded = std::string(8 - Digits.size(), '0') + Digits;
-  return Padded.substr(0, 4) + "-" + Padded.substr(4, 2) + "-" +
-         Padded.substr(6, 2);
 }
 
 // 'YYYY-MM-DD' -> yyyymmdd; иное - ошибка данных.
@@ -87,13 +84,15 @@ ClickHouseCalendarSource::ClickHouseCalendarSource(
     : ClickHouseCalendarSource(std::make_unique<CurlClickHouseClient>(Config)) {
 }
 
-std::vector<core::TradingDay> ClickHouseCalendarSource::tradingDays(
-    const std::string &SnapshotId, std::int32_t FromYmd, std::int32_t ToYmd) {
-  const std::string From = formatDate(FromYmd);
-  const std::string To = formatDate(ToYmd);
+void ClickHouseCalendarSource::requireReadySnapshot(
+    const std::string &SnapshotId) {
   if (!looksLikeUuid(SnapshotId))
     throw core::SnapshotNotFound("версия данных не найдена: " + SnapshotId);
-
+  {
+    std::shared_lock<std::shared_mutex> Lock(CacheMutex);
+    if (ReadySnapshots.contains(SnapshotId))
+      return;
+  }
   const auto Ready = parseTabSeparated(
       Client->query("SELECT count() FROM snapshots_ready WHERE snapshot_id = "
                     "{sid:UUID} FORMAT TabSeparated",
@@ -108,18 +107,26 @@ std::vector<core::TradingDay> ClickHouseCalendarSource::tradingDays(
   if (Ready[0][0] != "1")
     throw core::MarketDataError(
         "ClickHouse: неожиданный ответ snapshots_ready");
+  std::unique_lock<std::shared_mutex> Lock(CacheMutex);
+  ReadySnapshots.insert(SnapshotId);
+}
 
-  if (FromYmd > ToYmd)
-    return {};
+std::shared_ptr<const std::vector<core::TradingDay>>
+ClickHouseCalendarSource::loadSnapshotCalendar(const std::string &SnapshotId) {
+  {
+    std::shared_lock<std::shared_mutex> Lock(CacheMutex);
+    const auto It = CalendarBySnapshot.find(SnapshotId);
+    if (It != CalendarBySnapshot.end())
+      return It->second;
+  }
+  const auto Rows = parseTabSeparated(
+      Client->query("SELECT toString(date), is_trading FROM trading_calendar "
+                    "WHERE snapshot_id = {sid:UUID} "
+                    "ORDER BY date ASC FORMAT TabSeparated",
+                    {{"sid", SnapshotId}}));
 
-  const auto Rows = parseTabSeparated(Client->query(
-      "SELECT toString(date), is_trading FROM trading_calendar "
-      "WHERE snapshot_id = {sid:UUID} AND date BETWEEN {f:Date} AND {t:Date} "
-      "ORDER BY date ASC FORMAT TabSeparated",
-      {{"sid", SnapshotId}, {"f", From}, {"t", To}}));
-
-  std::vector<core::TradingDay> Days;
-  Days.reserve(Rows.size());
+  auto Days = std::make_shared<std::vector<core::TradingDay>>();
+  Days->reserve(Rows.size());
   for (const auto &Row : Rows) {
     if (Row.size() != 2)
       throw core::MarketDataError(
@@ -131,17 +138,39 @@ std::vector<core::TradingDay> ClickHouseCalendarSource::tradingDays(
           "ClickHouse: неверный is_trading в календаре: " + Row[1]);
     }
     Day.IsTrading = Row[1] == "1";
-    if (Day.Yyyymmdd < FromYmd || Day.Yyyymmdd > ToYmd) {
-      throw core::MarketDataError(
-          "ClickHouse: дата календаря вне запрошенного диапазона");
-    }
-    if (!Days.empty() && Day.Yyyymmdd <= Days.back().Yyyymmdd) {
+    if (!Days->empty() && Day.Yyyymmdd <= Days->back().Yyyymmdd) {
       throw core::MarketDataError(
           "ClickHouse: даты календаря не упорядочены (дубликат в данных?)");
     }
-    Days.push_back(Day);
+    Days->push_back(Day);
   }
-  return Days;
+  std::unique_lock<std::shared_mutex> Lock(CacheMutex);
+  const auto [It, Inserted] =
+      CalendarBySnapshot.emplace(SnapshotId, std::move(Days));
+  return It->second;
+}
+
+std::vector<core::TradingDay> ClickHouseCalendarSource::tradingDays(
+    const std::string &SnapshotId, std::int32_t FromYmd, std::int32_t ToYmd) {
+  validateYmd(FromYmd);
+  validateYmd(ToYmd);
+  requireReadySnapshot(SnapshotId);
+
+  if (FromYmd > ToYmd)
+    return {};
+
+  const auto AllDays = loadSnapshotCalendar(SnapshotId);
+  const auto Begin =
+      std::lower_bound(AllDays->begin(), AllDays->end(), FromYmd,
+                       [](const core::TradingDay &Day, std::int32_t Ymd) {
+                         return Day.Yyyymmdd < Ymd;
+                       });
+  const auto End =
+      std::upper_bound(Begin, AllDays->end(), ToYmd,
+                       [](std::int32_t Ymd, const core::TradingDay &Day) {
+                         return Ymd < Day.Yyyymmdd;
+                       });
+  return std::vector<core::TradingDay>(Begin, End);
 }
 
 } // namespace worker

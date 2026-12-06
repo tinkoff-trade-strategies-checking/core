@@ -2,7 +2,9 @@
 
 #include <charconv>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 #include "core/money/decimal.hpp"
@@ -94,28 +96,29 @@ std::string formatStringArrayParam(const std::vector<std::string> &Items) {
   return Out;
 }
 
-std::int64_t parseInt64(const std::string &Text, const char *What) {
+std::int64_t parseInt64(std::string_view Text, const char *What) {
   std::int64_t Value = 0;
   const auto [Ptr, Ec] =
       std::from_chars(Text.data(), Text.data() + Text.size(), Value);
   if (Ec != std::errc() || Ptr != Text.data() + Text.size()) {
     throw core::MarketDataError(
-        std::string("ClickHouse: неверное число в поле ") + What + ": " + Text);
+        std::string("ClickHouse: неверное число в поле ") + What + ": " +
+        std::string(Text));
   }
   return Value;
 }
 
-core::Decimal parseDecimal(const std::string &Text, const char *What) {
+core::Decimal parseDecimal(std::string_view Text, const char *What) {
   try {
     return core::Decimal::parse(Text);
   } catch (const std::exception &) {
     throw core::MarketDataError(
         std::string("ClickHouse: неверное десятичное в поле ") + What + ": " +
-        Text);
+        std::string(Text));
   }
 }
 
-void requireColumns(const std::vector<std::string> &Row, std::size_t N) {
+void requireColumns(std::span<const std::string_view> Row, std::size_t N) {
   if (Row.size() != N)
     throw core::MarketDataError(
         "ClickHouse: неожиданное число столбцов в ответе");
@@ -140,7 +143,7 @@ void validateIntervalSec(std::int32_t IntervalSec) {
   }
 }
 
-void appendParsedBar(const std::vector<std::string> &Row, std::size_t Offset,
+void appendParsedBar(std::span<const std::string_view> Row, std::size_t Offset,
                      std::int64_t ToMs, std::vector<core::Bar> &Bars) {
   core::Bar Bar;
   Bar.Index = static_cast<std::int64_t>(Bars.size());
@@ -332,29 +335,29 @@ ClickHouseBarSource::loadSnapshotSecurities(const std::string &SnapshotId) {
     if (It != SecuritiesBySnapshot.end())
       return It->second;
   }
-  const auto Rows = parseTabSeparated(
+  const std::string Body =
       Client->query("SELECT secid, sector, lot_size, price_step FROM "
                     "securities WHERE snapshot_id = {snapshot_id:UUID} "
                     "FORMAT TabSeparated",
-                    {{"snapshot_id", SnapshotId}}));
+                    {{"snapshot_id", SnapshotId}});
   auto Loaded = std::make_shared<SnapshotSecurities>();
-  for (const auto &Row : Rows) {
+  forEachTabSeparatedRow(Body, [&](std::span<const std::string_view> Row) {
     requireColumns(Row, 4);
-    const std::string &Secid = Row[0];
+    std::string Secid(Row[0]);
     if (Loaded->AmbiguousSecids.contains(Secid))
-      continue;
+      return;
     if (Loaded->BySecid.contains(Secid)) {
       Loaded->BySecid.erase(Secid);
-      Loaded->AmbiguousSecids.insert(Secid);
-      continue;
+      Loaded->AmbiguousSecids.insert(std::move(Secid));
+      return;
     }
     core::Security Sec;
     Sec.Secid = Secid;
-    Sec.Sector = Row[1];
+    Sec.Sector = std::string(Row[1]);
     Sec.LotSize = parseInt64(Row[2], "lot_size");
     Sec.PriceStep = parseDecimal(Row[3], "price_step");
-    Loaded->BySecid.emplace(Secid, std::move(Sec));
-  }
+    Loaded->BySecid.emplace(std::move(Secid), std::move(Sec));
+  });
   std::unique_lock<std::shared_mutex> Lock(MetadataMutex);
   const auto [It, Inserted] =
       SecuritiesBySnapshot.emplace(SnapshotId, std::move(Loaded));
@@ -384,16 +387,27 @@ ClickHouseBarSource::loadStoredIntervals(const std::string &SnapshotId) {
     if (It != StoredIntervalsBySnapshot.end())
       return It->second;
   }
-  const auto Rows = parseTabSeparated(
-      Client->query("SELECT DISTINCT secid, interval_sec FROM candles WHERE "
-                    "snapshot_id = {snapshot_id:UUID} FORMAT TabSeparated",
-                    {{"snapshot_id", SnapshotId}}));
+  std::string Body;
+  try {
+    Body = Client->query(
+        "SELECT DISTINCT secid, interval_sec FROM candle_day_stats WHERE "
+        "snapshot_id = {snapshot_id:UUID} FORMAT TabSeparated",
+        {{"snapshot_id", SnapshotId}});
+  } catch (const ClickHouseError &) {
+    Body.clear();
+  }
+  if (Body.empty()) {
+    Body =
+        Client->query("SELECT DISTINCT secid, interval_sec FROM candles WHERE "
+                      "snapshot_id = {snapshot_id:UUID} FORMAT TabSeparated",
+                      {{"snapshot_id", SnapshotId}});
+  }
   auto Loaded = std::make_shared<StoredIntervalsMap>();
-  for (const auto &Row : Rows) {
+  forEachTabSeparatedRow(Body, [&](std::span<const std::string_view> Row) {
     requireColumns(Row, 2);
     const std::int64_t Interval = parseInt64(Row[1], "interval_sec");
-    (*Loaded)[Row[0]].insert(static_cast<std::int32_t>(Interval));
-  }
+    (*Loaded)[std::string(Row[0])].insert(static_cast<std::int32_t>(Interval));
+  });
   std::unique_lock<std::shared_mutex> Lock(MetadataMutex);
   const auto [It, Inserted] =
       StoredIntervalsBySnapshot.emplace(SnapshotId, std::move(Loaded));
@@ -474,14 +488,14 @@ void ClickHouseBarSource::putCachedBars(
 std::vector<core::Bar>
 ClickHouseBarSource::fetchSingle(const core::BarRequest &Request,
                                  bool FromCandles) {
-  std::vector<std::vector<std::string>> Rows;
+  std::string Body;
   if (FromCandles) {
     QueryParams Params{{"snapshot_id", Request.SnapshotId},
                        {"secid", escapeParam(Request.Secid)},
                        {"interval_sec", std::to_string(Request.IntervalSec)},
                        {"from_ms", std::to_string(Request.FromMs)},
                        {"to_ms", std::to_string(Request.ToMs)}};
-    Rows = parseTabSeparated(Client->query(kCandlesSql, Params));
+    Body = Client->query(kCandlesSql, Params);
   } else {
     QueryParams Params{
         {"snapshot_id", Request.SnapshotId},
@@ -492,15 +506,14 @@ ClickHouseBarSource::fetchSingle(const core::BarRequest &Request,
         {"to_ms", std::to_string(Request.ToMs)}};
     const char *const Sql = Request.IntervalSec == 86400 ? kAggregateDailySql
                                                          : kAggregateMinutesSql;
-    Rows = parseTabSeparated(Client->query(Sql, Params));
+    Body = Client->query(Sql, Params);
   }
 
   std::vector<core::Bar> Bars;
-  Bars.reserve(Rows.size());
-  for (const auto &Row : Rows) {
+  forEachTabSeparatedRow(Body, [&](std::span<const std::string_view> Row) {
     requireColumns(Row, 8);
     appendParsedBar(Row, 0, Request.ToMs, Bars);
-  }
+  });
   return Bars;
 }
 
@@ -524,14 +537,14 @@ ClickHouseBarSource::fetchBatch(const std::string &SnapshotId,
     return Result;
   }
 
-  std::vector<std::vector<std::string>> Rows;
+  std::string Body;
   if (FromCandles) {
     QueryParams Params{{"snapshot_id", SnapshotId},
                        {"secids", formatStringArrayParam(Secids)},
                        {"interval_sec", std::to_string(IntervalSec)},
                        {"from_ms", std::to_string(FromMs)},
                        {"to_ms", std::to_string(ToMs)}};
-    Rows = parseTabSeparated(Client->query(kBatchCandlesSql, Params));
+    Body = Client->query(kBatchCandlesSql, Params);
   } else {
     QueryParams Params{
         {"snapshot_id", SnapshotId},
@@ -542,18 +555,24 @@ ClickHouseBarSource::fetchBatch(const std::string &SnapshotId,
         {"to_ms", std::to_string(ToMs)}};
     const char *const Sql = IntervalSec == 86400 ? kBatchAggregateDailySql
                                                  : kBatchAggregateMinutesSql;
-    Rows = parseTabSeparated(Client->query(Sql, Params));
+    Body = Client->query(Sql, Params);
   }
 
-  for (const auto &Row : Rows) {
+  std::string LastSecid;
+  std::vector<core::Bar> *LastSeries = nullptr;
+  forEachTabSeparatedRow(Body, [&](std::span<const std::string_view> Row) {
     requireColumns(Row, 9);
-    const auto It = Result.find(Row[0]);
-    if (It == Result.end()) {
-      throw core::MarketDataError(
-          "ClickHouse: неожиданный secid в пакетном ответе: " + Row[0]);
+    if (!LastSeries || Row[0] != LastSecid) {
+      LastSecid.assign(Row[0]);
+      const auto It = Result.find(LastSecid);
+      if (It == Result.end()) {
+        throw core::MarketDataError(
+            "ClickHouse: неожиданный secid в пакетном ответе: " + LastSecid);
+      }
+      LastSeries = &It->second;
     }
-    appendParsedBar(Row, 1, ToMs, It->second);
-  }
+    appendParsedBar(Row, 1, ToMs, *LastSeries);
+  });
   return Result;
 }
 

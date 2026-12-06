@@ -1,7 +1,10 @@
 #pragma once
 
+#include <functional>
 #include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -74,5 +77,11 @@ private:
 // без завершающего \n считается оборванным (ClickHouseError).
 std::vector<std::vector<std::string>>
 parseTabSeparated(const std::string &Body);
+
+// Потоковый разбор FORMAT TabSeparated без выделения vector<vector<string>>:
+// поля без '\' передаются как zero-copy string_view напрямую в Body.
+void forEachTabSeparatedRow(
+    std::string_view Body,
+    const std::function<void(std::span<const std::string_view>)> &Callback);
 
 } // namespace worker

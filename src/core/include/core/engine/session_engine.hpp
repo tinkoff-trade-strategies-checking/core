@@ -164,6 +164,9 @@ struct OrderEstimate {
   // Заполняется, если входная заявка имела IsBlindPrice = true и перевод в
   // рубли прошёл успешно (содержит рублёвые цены и IsBlindPrice = false).
   std::optional<OrderSpec> ResolvedOrder;
+  // Свободный кэш портфеля и позиция по бумаге заявки в лотах на шаге UpToStep.
+  Decimal AvailableCash;
+  std::int64_t PositionLots = 0;
 };
 
 // Оценка заявки на шаге UpToStep по close последнего бара (шаг <= курсора)

@@ -63,6 +63,7 @@ struct Fixture {
                                     "LKOH\t60\nLKOH\t86400\n"
                                     "SYNTH\t60\n";
   std::string Rows;
+  bool FailCandleDayStats = false;
   FakeClient::HandlerFn CustomDataHandler;
 
   worker::ClickHouseBarSource
@@ -79,6 +80,13 @@ struct Fixture {
                 return ReadySnapshots;
               if (Sql.find("FROM securities") != std::string::npos)
                 return SecuritiesRows;
+              if (Sql.find("SELECT DISTINCT secid, interval_sec FROM "
+                           "candle_day_stats") != std::string::npos) {
+                if (FailCandleDayStats)
+                  throw worker::ClickHouseError(
+                      "UNKNOWN_TABLE: candle_day_stats");
+                return StoredIntervalsRows;
+              }
               if (Sql.find(
                       "SELECT DISTINCT secid, interval_sec FROM candles") !=
                   std::string::npos)
@@ -470,6 +478,22 @@ TEST(ClickHouseBarSource, CachesImmutableSnapshotMetadata) {
 
   EXPECT_EQ(F.countSql("FROM snapshots_ready"), 1u);
   EXPECT_EQ(F.countSql("FROM securities"), 1u);
+  EXPECT_EQ(
+      F.countSql("SELECT DISTINCT secid, interval_sec FROM candle_day_stats"),
+      1u);
+  EXPECT_EQ(F.countSql("SELECT DISTINCT secid, interval_sec FROM candles"), 0u);
+}
+
+TEST(ClickHouseBarSource, FallsBackToCandlesWhenCandleDayStatsUnavailable) {
+  Fixture F;
+  F.FailCandleDayStats = true;
+  F.Rows = "100\t160\t10.0\t11.0\t9.0\t10.5\t100\t1050.0\n";
+  auto Source = F.make();
+
+  EXPECT_EQ(Source.load({kSnap, "SBER", 60, 0, 1000}).size(), 1u);
+  EXPECT_EQ(
+      F.countSql("SELECT DISTINCT secid, interval_sec FROM candle_day_stats"),
+      1u);
   EXPECT_EQ(F.countSql("SELECT DISTINCT secid, interval_sec FROM candles"), 1u);
 }
 

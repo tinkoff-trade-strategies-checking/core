@@ -28,13 +28,12 @@ void TimelineCache::evictWhileOverLimit() {
   }
 }
 
-void TimelineCache::put(TimelineKey Key,
-                        std::shared_ptr<const core::Timeline> Timeline) {
+void TimelineCache::putLocked(TimelineKey Key,
+                              std::shared_ptr<const core::Timeline> Timeline) {
   if (!Timeline) {
     return;
   }
   const std::size_t Bars = Timeline->totalBars();
-  std::lock_guard<std::mutex> Lock(Mutex);
   const auto It = Index.find(Key);
   if (Bars > MaxBars) {
     if (It != Index.end()) {
@@ -65,6 +64,78 @@ void TimelineCache::put(TimelineKey Key,
   }
   TotalBars += Bars;
   evictWhileOverLimit();
+}
+
+void TimelineCache::put(TimelineKey Key,
+                        std::shared_ptr<const core::Timeline> Timeline) {
+  if (!Timeline) {
+    return;
+  }
+  std::lock_guard<std::mutex> Lock(Mutex);
+  putLocked(std::move(Key), std::move(Timeline));
+}
+
+std::shared_ptr<const core::Timeline> TimelineCache::getOrLoad(
+    const TimelineKey &Key,
+    const std::function<std::shared_ptr<const core::Timeline>()> &Loader) {
+  std::shared_ptr<InFlight> Flight;
+  bool IsLeader = false;
+  {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    const auto It = Index.find(Key);
+    if (It != Index.end()) {
+      Items.splice(Items.begin(), Items, It->second);
+      return It->second->Timeline;
+    }
+    const auto FlightIt = InFlightLoads.find(Key);
+    if (FlightIt != InFlightLoads.end()) {
+      Flight = FlightIt->second;
+    } else {
+      Flight = std::make_shared<InFlight>();
+      InFlightLoads.emplace(Key, Flight);
+      IsLeader = true;
+    }
+  }
+
+  if (!IsLeader) {
+    std::unique_lock<std::mutex> FlightLock(Flight->Mutex);
+    Flight->Cv.wait(FlightLock, [&] { return Flight->Done; });
+    if (Flight->Error) {
+      std::rethrow_exception(Flight->Error);
+    }
+    return Flight->Result;
+  }
+
+  std::shared_ptr<const core::Timeline> Loaded;
+  std::exception_ptr Err;
+  try {
+    Loaded = Loader();
+  } catch (...) {
+    Err = std::current_exception();
+  }
+
+  {
+    std::lock_guard<std::mutex> Lock(Mutex);
+    if (!Err && Loaded) {
+      try {
+        putLocked(Key, Loaded);
+      } catch (...) {
+        Err = std::current_exception();
+      }
+    }
+    InFlightLoads.erase(Key);
+  }
+  {
+    std::lock_guard<std::mutex> FlightLock(Flight->Mutex);
+    Flight->Result = Loaded;
+    Flight->Error = Err;
+    Flight->Done = true;
+  }
+  Flight->Cv.notify_all();
+  if (Err) {
+    std::rethrow_exception(Err);
+  }
+  return Loaded;
 }
 
 std::size_t TimelineCache::size() const {
